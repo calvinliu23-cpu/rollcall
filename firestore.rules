@@ -1,0 +1,50 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+
+    // ▼ 主播後台管理員名單：要和 config.js 的 ADMIN_EMAILS 一致
+    function isAdmin() {
+      return signedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email.lower() in [
+          'calvinliu23@gmail.com'
+        ];
+    }
+
+    // 點名狀態、特別獎紀錄：所有人可讀，只有管理員可寫
+    match /game/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // 獎項圖片：所有人可讀，只有管理員可上傳
+    match /images/{imgId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // 分數：所有人可讀（排行榜），只有管理員（後台抽卡）可寫，玩家無法自己改分數
+    match /scores/{uid} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // 玩家登錄資料：只能寫自己的，暱稱設定後不可修改
+    match /entries/{uid} {
+      allow read: if true;
+      allow create: if signedIn() && request.auth.uid == uid && validEntry();
+      allow update: if isAdmin()
+        || (signedIn() && request.auth.uid == uid && validEntry()
+            && request.resource.data.nickname == resource.data.nickname);
+      allow delete: if isAdmin();
+    }
+
+    function validEntry() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['nickname', 'roundId', 'at', 'summonedRound'])
+        && d.nickname is string && d.nickname.size() > 0 && d.nickname.size() <= 20;
+    }
+  }
+}
