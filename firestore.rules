@@ -1,3 +1,21 @@
+抓到兇手了！就在最下面這段 `validEntry()`：
+
+```
+return d.keys().hasOnly(['nickname', 'roundId', 'at', 'summonedRound'])
+
+```
+
+它原本只允許這 4 個欄位，所以我們一加上 `hiveId` 就被 Firestore 擋掉。
+
+我已經幫你把安全規則升級好了，現在它不僅允許 `hiveId` 寫入，而且**連資料庫底層也幫你鎖死「`hiveId` 一旦建立後，玩家永遠不能修改」**（就算有人懂程式想繞過前端介面偷改也改不了）。
+
+### 更新步驟（10 秒搞定）：
+
+1. 複製下方整段新的 `firestore.rules` 程式碼。
+2. 回到 **Firebase 主控台 → Firestore Database →「規則」分頁**。
+3. 把原本的規則全選刪除、貼上這段新的，按下 **「發布」**（建議也順便更新電腦裡的 `firestore.rules` 存檔留底）。
+
+```
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -31,20 +49,26 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
-    // 玩家登錄資料：只能寫自己的，暱稱設定後不可修改
+    // 玩家登錄資料：只能寫自己的，暱稱與 HIVE ID 設定後不可修改
     match /entries/{uid} {
       allow read: if true;
       allow create: if signedIn() && request.auth.uid == uid && validEntry();
       allow update: if isAdmin()
         || (signedIn() && request.auth.uid == uid && validEntry()
-            && request.resource.data.nickname == resource.data.nickname);
+            && request.resource.data.nickname == resource.data.nickname
+            && (!('hiveId' in resource.data) || request.resource.data.hiveId == resource.data.hiveId));
       allow delete: if isAdmin();
     }
 
     function validEntry() {
       let d = request.resource.data;
-      return d.keys().hasOnly(['nickname', 'roundId', 'at', 'summonedRound'])
-        && d.nickname is string && d.nickname.size() > 0 && d.nickname.size() <= 20;
+      return d.keys().hasOnly(['nickname', 'hiveId', 'roundId', 'at', 'summonedRound'])
+        && d.nickname is string && d.nickname.size() > 0 && d.nickname.size() <= 20
+        && d.hiveId is string && d.hiveId.size() > 0 && d.hiveId.size() <= 30;
     }
   }
 }
+
+```
+
+發布完成後，回到觀眾視窗直接再按一次「綁定並開始參加點名」就能順利進入了！
