@@ -957,4 +957,205 @@ function adminAutoRoll(){
   if(!isAdminTab()) return; const s=cur(); if(s.phase!=='open') return;
   entries.forEach((e,id)=>{
     if(e.roundId!==s.roundId) return;
-    const key=id
+    const key=id+':'+s.roundId; if(rolled.has(key)) return;
+    rolled.add(key);
+    rollQueue=rollQueue.then(()=>rollFor(id,s.roundId)).catch(()=>{ rolled.delete(key); });
+  });
+}
+async function rollFor(id,rid){
+  const s=cur(); if(s.roundId!==rid || s.phase!=='open') return;
+  const e=entries.get(id); if(!e || e.roundId!==rid) return;
+  const prev=scores.get(id);
+  if(prev && ((prev.pending&&prev.pending.roundId===rid)||(prev.last&&prev.last.roundId===rid))) return;
+  const sid=s.sessionId, mult=s.multiplier||1;
+  const same = prev && prev.sessionId===sid;
+  const N=Math.max(1,Math.min(10,+s.cardsPerDraw||10));
+  const cards=rollCards(s,N);
+  const best=cards.reduce((a,c)=>(c.stars>a.stars||(c.stars===a.stars&&c.pts>a.pts))?c:a);
+  const sum=cards.reduce((a,c)=>a+c.pts,0); const gained=sum*mult;
+  const J=s.jackpot||{};
+  let prize = (J.enabled && J.prize && crypto.getRandomValues(new Uint32Array(1))[0]/4294967296*100 < (+J.prob||0)) ? J.prize : null;
+  if(prize && jpLeft()<=0) prize=null;
+  const data={nickname:e.nickname||'召喚師', hiveId:e.hiveId||(prev&&prev.hiveId)||'', sessionId:sid,
+    total:same?(prev.total||0):0, draws:same?(prev.draws||0):0, n5:same?(prev.n5||0):0, n4:same?(prev.n4||0):0, tc:same?(prev.tc||{}):{}, bonus:same?(prev.bonus||0):0, history:same?(prev.history||[]):[], last:same?(prev.last||null):null,
+    pending:{roundId:rid, roundNo:s.roundNo, label:best.label, stars:best.stars, pts:sum, mult, gained, prize, tierId:best.tierId, cards},
+    updatedAt:same?(prev.updatedAt||Date.now()):Date.now()};
+  await db.doc('scores/'+id).set(data);
+  scores.set(id,data);
+}
+
+// admin applies a player's result once they press 召喚
+const applied=new Set(); let jpChain=Promise.resolve();
+async function applyPending(id){
+  const s=cur(); const sc=scores.get(id);
+  if(!sc||!sc.pending||sc.pending.roundId!==s.roundId) return;
+  const key=id+':'+s.roundId; if(applied.has(key)) return; applied.add(key);
+  const p=sc.pending;
+  try{
+    const pc=(p.cards&&p.cards.length)?p.cards:[{stars:p.stars}];
+    const c5=pc.filter(c=>(+c.stars||0)>=5).length, c4=pc.filter(c=>(+c.stars||0)===4).length;
+    const tc={...(sc.tc||{})}; pc.forEach(c=>{ if(c.tierId) tc[c.tierId]=(tc[c.tierId]||0)+1; });
+    const hid = sc.hiveId || (entries.get(id)||{}).hiveId || '';
+    const nd={nickname:sc.nickname, hiveId:hid, sessionId:sc.sessionId, total:(sc.total||0)+p.gained, draws:(sc.draws||0)+1, n5:(sc.n5||0)+c5, n4:(sc.n4||0)+c4, tc, bonus:sc.bonus||0,
+      history:[...(sc.history||[]),{roundNo:p.roundNo,label:p.label,stars:p.stars,gained:p.gained,prize:p.prize||null,n:(p.cards||[]).length||1}].slice(-12), last:p, pending:null, updatedAt:Date.now()};
+    await db.doc('scores/'+id).set(nd);
+    scores.set(id,nd);
+    if(p.prize){
+      jpChain = jpChain.then(async()=>{
+        const prev = jackpot && jackpot.sessionId===sc.sessionId ? (jackpot.wins||[]) : [];
+        const wins = [...prev,{uid:id,nickname:sc.nickname,hiveId:hid,prize:p.prize,roundNo:p.roundNo,at:Date.now()}].slice(-50);
+        jackpot = {sessionId:sc.sessionId, wins};
+        await db.doc('game/jackpot').set(jackpot);
+        renderWinners();
+      }).catch(()=>{});
+    }
+  }catch(e){ applied.delete(key); }
+}
+function adminSweep(){
+  if(!isAdminTab()) return; const s=cur(); if(s.phase!=='summon' && s.phase!=='open') return;
+  adminAutoRoll();
+  entries.forEach((e,id)=>{ if(e.summonedRound===s.roundId) applyPending(id); });
+}
+$('#btnEnd').onclick=()=>guarded(async()=>{
+  const rid=cur().roundId;
+  await rollQueue.catch(()=>{});
+  const ids=[...scores.entries()].filter(([,v])=>v.pending&&v.pending.roundId===rid).map(([id])=>id);
+  for(let i=0;i<ids.length;i+=6){ await Promise.all(ids.slice(i,i+6).map(applyPending)); }
+  const se=cur();
+  if((+se.attendBonus||0)>0 && se.roundNo>=se.maxRounds){ const n=await awardAttendance(se, se.maxRounds); $('#aErr').textContent=`本場點名全部結束，已發放全勤獎給 ${n} 位召喚師。`; }
+  await writeState({phase:'idle'}); $('#aMult').value='1';
+});
+
+// full-attendance bonus
+async function awardAttendance(s, required){
+  const X=+s.attendBonus||0; if(X<=0||required<=0) return 0;
+  const list=[...scores.entries()].filter(([,v])=>v.sessionId===s.sessionId && (v.draws||0)>=required && !(v.bonus>0));
+  for(let i=0;i<list.length;i+=6){
+    await Promise.all(list.slice(i,i+6).map(async([id,v])=>{
+      const nd={...v, total:(v.total||0)+X, bonus:X, history:[...(v.history||[]),{bonus:true,label:'全勤獎',gained:X}].slice(-12)};
+      await db.doc('scores/'+id).set(nd); scores.set(id,nd);
+    }));
+  }
+  return list.length;
+}
+function attendedCount(sc,s){
+  let n = sc && sc.sessionId===s.sessionId ? (sc.draws||0) : 0;
+  const mine=entries.get(uid)||{};
+  if(s.phase!=='idle' && mine.roundId===s.roundId && !(sc && sc.last && sc.last.roundId===s.roundId)) n++;
+  return n;
+}
+function renderAttend(){
+  const s=cur(); const X=+s.attendBonus||0;
+  const el=$('#attInfo'), st=$('#sAtt');
+  if(X<=0){ el.classList.add('hidden'); st.classList.add('hidden'); return; }
+  st.classList.remove('hidden'); st.textContent=`🏅 全勤獎：參加全部 ${s.maxRounds} 次點名，額外 +${X} 分`;
+  if(!uid){ el.classList.add('hidden'); return; }
+  const sc=scores.get(uid); el.classList.remove('hidden');
+  if(sc && sc.sessionId===s.sessionId && sc.bonus>0){ el.textContent=`🏅 全勤獎已入帳 +${sc.bonus} 分！`; return; }
+  const att=attendedCount(sc,s);
+  const passed = s.phase==='idle' ? s.roundNo : s.roundNo-1;
+  const missed = passed - Math.min(att, passed) > 0 && !(s.phase!=='idle' && att>=s.roundNo);
+  el.textContent = missed ? `🏅 全勤獎（+${X} 分）：這場已錯過點名，下一場再挑戰！` : `🏅 全勤獎：參加全部 ${s.maxRounds} 次點名額外 +${X} 分（你已參加 ${att} / ${s.maxRounds} 次）`;
+}
+$('#btnAttend').onclick=()=>{
+  const s=cur(); const done = s.phase==='idle' ? s.roundNo : s.roundNo-1;
+  if(!(+s.attendBonus>0)){ $('#sErr').textContent='請先設定全勤獎分數並儲存。'; return; }
+  if(done<=0){ $('#sErr').textContent='還沒有完成任何一次點名。'; return; }
+  guarded(async()=>{ const n=await awardAttendance(s, done); $('#sErr').textContent=`已依已完成的 ${done} 次點名，發放全勤獎給 ${n} 位召喚師（已領過的不會重複發放）。`; });
+};
+
+// settings
+function shrink(file){
+  return new Promise((res,rej)=>{
+    const fr=new FileReader();
+    fr.onload=()=>{ const im=new Image();
+      im.onload=()=>{ const max=360, k=Math.min(1,max/Math.max(im.width,im.height));
+        const c=document.createElement('canvas'); c.width=Math.round(im.width*k); c.height=Math.round(im.height*k);
+        c.getContext('2d').drawImage(im,0,0,c.width,c.height);
+        let url=c.toDataURL('image/webp',0.85);
+        if(!url.startsWith('data:image/webp')) url=c.toDataURL('image/png');
+        if(url.length>240000) url=c.toDataURL('image/jpeg',0.8);
+        res(url); };
+      im.onerror=()=>rej(new Error('無法讀取這張圖片'));
+      im.src=fr.result; };
+    fr.onerror=()=>rej(new Error('無法讀取檔案'));
+    fr.readAsDataURL(file);
+  });
+}
+async function uploadImg(key,file){
+  if(!file || !file.type.startsWith('image/')){ $('#sErr').textContent='請選擇圖片檔。'; return; }
+  $('#sErr').textContent='圖片上傳中…';
+  try{ const data=await shrink(file); if(data.length>250000) throw new Error('圖片太大，請換一張小一點的');
+    await db.doc('images/'+key).set({data}); $('#sErr').textContent='圖片已更新，觀眾翻卡時會立刻使用。'; }
+  catch(e){ $('#sErr').textContent='圖片上傳失敗：'+(e.message||''); }
+}
+async function removeImg(key){ try{ await db.doc('images/'+key).delete(); $('#sErr').textContent='圖片已移除。'; }catch(e){ $('#sErr').textContent='移除失敗。'; } }
+function imgCellHTML(key,upAttr,rmAttr){
+  const u=images[key];
+  return (u?`<img class="thumb" src="${u}" alt="">`:'<span class="thumb">無圖</span>')
+    + `<label class="upl">${u?'更換':'上傳'}<input type="file" accept="image/*" ${upAttr}></label>`
+    + (u?`<button class="ghost" ${rmAttr} style="padding:2px 8px;font-size:.78rem">移除</button>`:'');
+}
+function renderJImg(){ $('#jImgCell').innerHTML = imgCellHTML('jackpot','data-up="jackpot"','data-rmimg="jackpot"'); }
+$('#jImgCell').addEventListener('change',e=>{ const k=e.target.dataset.up; if(k&&e.target.files[0]) uploadImg(k,e.target.files[0]); });
+$('#jImgCell').addEventListener('click',e=>{ const k=e.target.dataset.rmimg; if(k) removeImg(k); });
+
+$('#saveTitle').onclick=()=>{
+  const v=$('#sTitle').value.trim();
+  if(!v){ $('#tErr').textContent='請輸入名稱。'; return; }
+  $('#tErr').textContent='';
+  guarded(async()=>{ await writeState({siteTitle:v, sessionName:$('#sName').value.trim()}); $('#tErr').textContent='已套用，所有觀眾畫面都會立刻更新。'; });
+};
+let draftTiers=null;
+function fillSettings(){
+  const s=cur();
+  $('#sTitle').value=s.siteTitle||'';
+  const J=s.jackpot||{}; $('#jOn').checked=!!J.enabled; $('#jPrize').value=J.prize||''; $('#jProb').value=J.prob??0.5; $('#jLimit').value=String(J.limit||0);
+  $('#sName').value=s.sessionName||''; $('#sMax').value=s.maxRounds; $('#sCards').value=s.cardsPerDraw||10; $('#sAttend').value=s.attendBonus||0;
+  draftTiers = s.tiers.map((t,i)=>({...t, id:t.id||('t'+i)})); drawTiers(); renderJImg();
+}
+function drawTiers(){
+  $('#tierRows').innerHTML = draftTiers.map((t,i)=>`<tr>
+    <td><div class="imgcell">${imgCellHTML(t.id,`data-up="${esc(t.id)}"`,`data-rmimg="${esc(t.id)}"`)}</div></td>
+    <td><input type="text" data-i="${i}" data-k="label" value="${esc(t.label)}" maxlength="20" aria-label="獎項名稱"></td>
+    <td><input type="number" data-i="${i}" data-k="stars" value="${t.stars}" min="1" max="6" style="width:70px" aria-label="星數"></td>
+    <td><input type="number" data-i="${i}" data-k="prob" value="${t.prob}" min="0" max="100" step="0.01" style="width:90px" aria-label="機率"></td>
+    <td><input type="number" data-i="${i}" data-k="pts" value="${t.pts}" min="0" max="100" style="width:80px" aria-label="分數"></td>
+    <td><input type="number" data-i="${i}" data-k="cap" value="${t.cap||0}" min="0" max="999" style="width:80px" aria-label="整場上限"></td>
+    <td><button class="ghost" data-del="${i}" ${draftTiers.length<=1?'disabled':''}>刪除</button></td></tr>`).join('');
+  sumCheck();
+}
+function sumCheck(){
+  const sum=draftTiers.reduce((a,t)=>a+(+t.prob||0),0);
+  const ok=Math.abs(sum-100)<0.001;
+  $('#tierSum').textContent = ok ? '機率合計 100%。' : `機率合計 ${+sum.toFixed(2)}%，需要剛好 100% 才能儲存。`;
+  $('#tierSum').classList.toggle('bad',!ok);
+  return ok;
+}
+$('#tierRows').addEventListener('input',e=>{ const el=e.target; if(el.dataset.k){ const t=draftTiers[+el.dataset.i]; t[el.dataset.k] = el.type==='checkbox' ? el.checked : (el.dataset.k==='label'?el.value:+el.value); sumCheck(); } });
+$('#tierRows').addEventListener('click',e=>{ const r=e.target.dataset.rmimg; if(r){ removeImg(r); return; } const d=e.target.dataset.del; if(d!==undefined){ draftTiers.splice(+d,1); drawTiers(); } });
+$('#tierRows').addEventListener('change',e=>{ const k=e.target.dataset.up; if(k&&e.target.files&&e.target.files[0]) uploadImg(k,e.target.files[0]); });
+$('#addTier').onclick=()=>{ draftTiers.push({id:'t'+Date.now().toString(36),label:'新獎項',stars:5,prob:0,pts:1}); drawTiers(); };
+$('#saveSettings').onclick=()=>{
+  $('#sErr').textContent='';
+  if(!sumCheck()){ $('#sErr').textContent='請先把機率調整到合計 100%。'; return; }
+  if(draftTiers.some(t=>!String(t.label).trim())){ $('#sErr').textContent='每個獎項都需要名稱。'; return; }
+  if($('#jOn').checked && !$('#jPrize').value.trim()){ $('#sErr').textContent='啟用特別獎時請填寫獎品名稱。'; return; }
+  guarded(async()=>{
+    await writeState({attendBonus:Math.max(0,Math.min(999,parseInt($('#sAttend').value,10)||0)), cardsPerDraw:Math.max(1,Math.min(10,parseInt($('#sCards').value,10)||10)), maxRounds:Math.max(1,Math.min(20,parseInt($('#sMax').value,10)||5)), tiers:draftTiers.map(t=>({id:t.id,cap:Math.max(0,parseInt(t.cap,10)||0),label:String(t.label).trim(),stars:+t.stars||3,prob:+t.prob||0,pts:+t.pts||0})), jackpot:{enabled:$('#jOn').checked, prize:$('#jPrize').value.trim(), prob:Math.max(0,Math.min(100,+$('#jProb').value||0)), limit:+$('#jLimit').value||0}});
+    $('#sErr').textContent='設定已儲存。';
+  });
+};
+let confirmNew=0;
+$('#newSession').onclick=()=>{
+  if(Date.now()-confirmNew>4000){ confirmNew=Date.now(); $('#sErr').textContent='再按一次確認：開始新場次後，排行榜會從 0 分重新計算（舊場次分數保留但不顯示）。'; return; }
+  confirmNew=0;
+  guarded(async()=>{ await writeState({sessionId:'s'+Date.now().toString(36), sessionName:$('#sName').value.trim(), phase:'idle', roundId:null, roundNo:0}); $('#sErr').textContent='新場次已開始。'; });
+};
+$('#copyBoard').onclick=async()=>{
+  const txt=sessionScores().slice(0,20).map(([id,v],i)=>`${i+1}. ${v.nickname} (${getHiveId(id,v)}) ${v.total} 分`).join('\n');
+  try{ await navigator.clipboard.writeText(txt); $('#copyMsg').textContent='已複製。'; }catch(e){ $('#copyMsg').textContent='無法存取剪貼簿，請手動選取上方表格。'; }
+};
+</script>
+</body>
+</html>
